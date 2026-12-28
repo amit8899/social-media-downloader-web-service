@@ -731,17 +731,13 @@ def extract_video(video_url, cookies_str=None, platform=None):
                 'Accept-Language': 'en-US,en;q=0.9',
             }
 
-        # For YouTube: use android client with missing_pot.
-        # android talks directly to the mobile Innertube API and returns itag=18 (360p progressive,
-        # always works without PO Token) as well as high-quality DASH format listings (720p, 1080p).
-        # missing_pot: tells yt-dlp to include DASH formats even if PO Token is missing.
-        # When authenticated session cookies are present, yt-dlp requests allow unrestricted downloads.
+        # For YouTube: try ios_producer first (works on IPv4/mobile without JS runtime or PO token,
+        # returning direct MP4 video + M4A audio). Fall back to yt-dlp default, then android+missing_pot
+        # (for older yt-dlp builds).
         if platform == 'youtube':
             ydl_opts['extractor_args'] = {
                 'youtube': {
-                    'player_skip': ['webpage', 'configs'],
-                    'player_client': ['android'],
-                    'formats': ['missing_pot'],
+                    'player_client': ['ios_producer'],
                 }
             }
         elif platform == 'facebook':
@@ -837,13 +833,34 @@ def extract_video(video_url, cookies_str=None, platform=None):
                 try:
                     info = _do_extract(ydl_opts)
                 except Exception as first_err:
+                    info = None
                     if cookie_file:
                         print(f"[EXTRACT_VIDEO] YouTube extraction with cookies failed ({first_err}). Retrying WITHOUT cookies...", flush=True)
                         ydl_opts_no_cookie = dict(ydl_opts)
                         ydl_opts_no_cookie.pop('cookiefile', None)
-                        info = _do_extract(ydl_opts_no_cookie)
-                    else:
-                        raise first_err
+                        try:
+                            info = _do_extract(ydl_opts_no_cookie)
+                        except Exception:
+                            info = None
+                    if not info:
+                        print(f"[EXTRACT_VIDEO] YouTube ios_producer failed ({first_err}). Falling back to default client...", flush=True)
+                        ydl_opts_default = dict(ydl_opts)
+                        ydl_opts_default.pop('cookiefile', None)
+                        ydl_opts_default.pop('extractor_args', None)
+                        try:
+                            info = _do_extract(ydl_opts_default)
+                        except Exception as default_err:
+                            print(f"[EXTRACT_VIDEO] YouTube default client failed ({default_err}). Falling back to android+missing_pot...", flush=True)
+                            ydl_opts_android = dict(ydl_opts)
+                            ydl_opts_android.pop('cookiefile', None)
+                            ydl_opts_android['extractor_args'] = {
+                                'youtube': {
+                                    'player_skip': ['webpage', 'configs'],
+                                    'player_client': ['android'],
+                                    'formats': ['missing_pot'],
+                                }
+                            }
+                            info = _do_extract(ydl_opts_android)
             else:
                 try:
                     info = _do_extract(ydl_opts)
@@ -1047,8 +1064,11 @@ def extract_video(video_url, cookies_str=None, platform=None):
             if is_hls:
                 f['ext'] = 'mp4'
                 if vc in ('none', '') and ac in ('none', ''):
-                    vc = 'h264'
-                    ac = 'aac'
+                    if f.get('height') or f.get('width'):
+                        vc = 'h264'
+                        ac = 'aac'
+                    else:
+                        ac = 'aac'
 
             has_v = vc not in ('none', '')
             has_a = ac not in ('none', '')
@@ -1075,7 +1095,7 @@ def extract_video(video_url, cookies_str=None, platform=None):
                 has_a = True
                 h = h or 480
             elif not has_v and not has_a:
-                if (f.get('ext') or '').lower() == 'mp4' and f.get('video_ext') == 'mp4':
+                if vc != 'none' and (f.get('ext') or '').lower() == 'mp4' and f.get('video_ext') == 'mp4':
                     has_v = True
                     has_a = True
                 else:
@@ -1177,17 +1197,17 @@ def extract_video(video_url, cookies_str=None, platform=None):
         if high_video_fmts:
             raw_video_fmts = high_video_fmts
 
-        # 5. Sort video: prefer playable audio, height, HLS for YouTube HD, H.264/AVC codec,
-        # native audio, MP4, then filesize. HLS is preferred over missing-PO DASH at the
-        # same resolution because it is the current token-free HD path.
+        # 5. Sort video: prefer playable audio, height, direct HTTPS over video-only HLS for YouTube
+        # (so VideoAudioMuxer can mux video+audio MP4/M4A), H.264/AVC codec, native audio, MP4, filesize.
         def _video_sort_key(f):
             has_any_audio = 1 if (f.get('has_audio') or f.get('audio_url')) else 0
             vc_str = (f.get('vcodec') or '').lower()
             is_hls = 1 if f.get('is_hls') else 0
+            stream_pref = (0 if is_hls else 1) if platform == 'youtube' else is_hls
             is_h264 = 1 if ('avc' in vc_str or 'h264' in vc_str) else 0
             native_audio = 1 if f.get('has_audio') else 0
             is_mp4 = 1 if (f.get('ext') or '').upper() == 'MP4' else 0
-            return (has_any_audio, f.get('height', 0), is_hls, is_h264, native_audio, is_mp4, f.get('filesize', 0))
+            return (has_any_audio, f.get('height', 0), stream_pref, is_h264, native_audio, is_mp4, f.get('filesize', 0))
 
         raw_video_fmts.sort(key=_video_sort_key, reverse=True)
 
