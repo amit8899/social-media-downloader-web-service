@@ -387,6 +387,181 @@ try:
 except Exception as _ph_patch_err:
     print(f"[EXTRACT_VIDEO] Failed to hot-patch PornHubIE: {_ph_patch_err}", flush=True)
 
+# Hot-patch yt-dlp's xhamster extractor when xplayerSettings.sources URLs are obfuscated
+try:
+    import yt_dlp.extractor.xhamster as _xh_mod
+    from yt_dlp.utils import ExtractorError as _XhExtractorError
+
+    _orig_xh_real_extract = _xh_mod.XHamsterIE._real_extract
+
+    def _patched_xh_real_extract(self, url):
+        try:
+            res = _orig_xh_real_extract(self, url)
+            if res and (res.get('formats') or res.get('url')):
+                return res
+        except Exception as orig_err:
+            print(f"[EXTRACT_VIDEO] Original XHamsterIE failed ({orig_err}), trying direct preload HLS fallback", flush=True)
+
+        import urllib.request
+        import urllib.parse
+        import ssl
+        import html as py_html
+
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+
+        mobile_ua = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
+        req = urllib.request.Request(
+            url,
+            headers={
+                'User-Agent': mobile_ua,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+            }
+        )
+        with urllib.request.urlopen(req, context=ctx, timeout=20) as resp:
+            webpage = resp.read().decode('utf-8', errors='ignore')
+
+        title = None
+        thumbnail = None
+        duration = None
+        video_id = None
+
+        m_init = re.search(r'window\.initials\s*=\s*(\{.+?\});\s*</script>', webpage, re.S)
+        if not m_init:
+            m_init = re.search(r'window\.initials\s*=\s*(\{.+?\});', webpage)
+        if m_init:
+            try:
+                initials = json.loads(m_init.group(1))
+                ve = initials.get('videoEntity') or {}
+                vm = initials.get('videoModel') or {}
+                xp = initials.get('xplayerSettings') or {}
+                title = ve.get('title')
+                duration = ve.get('duration') or xp.get('duration') or vm.get('duration')
+                video_id = str(ve.get('id') or vm.get('id') or xp.get('videoId') or '')
+                thumbnail = ve.get('thumbBig') or ve.get('thumb')
+                if not thumbnail and isinstance(ve.get('thumbs'), dict):
+                    thumbnail = next(iter(ve['thumbs'].values()), None)
+            except Exception as init_err:
+                print(f"[EXTRACT_VIDEO] XHamster initials parse warning: {init_err}", flush=True)
+
+        if not title:
+            title = self._html_search_meta(('og:title', 'twitter:title'), webpage, default=None)
+        if not title:
+            title = self._html_search_regex(r'<title>([^<]+)</title>', webpage, 'title', default=None)
+        if title:
+            title = py_html.unescape(title)
+            title = re.sub(r'\s*[-|]\s*xHamster.*$', '', title, flags=re.I).strip()
+        if not thumbnail:
+            thumbnail = self._html_search_meta(('og:image', 'twitter:image'), webpage, default=None)
+        if not video_id:
+            m_id = re.search(r'-([A-Za-z0-9]+)(?:[/?#]|$)', url)
+            video_id = m_id.group(1) if m_id else 'xhamster_video'
+
+        m_preload = re.search(r'<link[^>]+rel=["\']preload["\'][^>]+href=["\']([^"\']+\.m3u8[^"\']*)["\']', webpage, re.I)
+        if not m_preload:
+            m_preload = re.search(r'(https?://[^"\'<> ]+\.m3u8[^"\'<> ]*)', webpage)
+        if not m_preload:
+            raise _XhExtractorError('No video formats found (no preload m3u8 in page)', expected=True)
+
+        raw_m3u8_url = py_html.unescape(m_preload.group(1))
+        candidate_masters = []
+        if '.av1.mp4.m3u8' in raw_m3u8_url:
+            candidate_masters.append(raw_m3u8_url.replace('.av1.mp4.m3u8', '.h264.mp4.m3u8'))
+        candidate_masters.append(raw_m3u8_url)
+
+        parsed_u = urllib.parse.urlparse(url)
+        referer = f'{parsed_u.scheme}://{parsed_u.netloc}/'
+
+        formats = []
+        formats_set = set()
+        for master_url in candidate_masters:
+            try:
+                m_req = urllib.request.Request(
+                    master_url,
+                    headers={'User-Agent': mobile_ua, 'Accept': '*/*', 'Referer': referer}
+                )
+                with urllib.request.urlopen(m_req, context=ctx, timeout=12) as m_resp:
+                    m3u8_text = m_resp.read().decode('utf-8', errors='ignore')
+            except Exception as m_err:
+                print(f"[EXTRACT_VIDEO] XHamster master fetch failed for {master_url}: {m_err}", flush=True)
+                continue
+
+            if '#EXT-X-STREAM-INF' in m3u8_text:
+                lines = [ln.strip() for ln in m3u8_text.splitlines() if ln.strip()]
+                for idx, ln in enumerate(lines):
+                    if ln.startswith('#EXT-X-STREAM-INF:'):
+                        stream_uri = None
+                        for nxt in lines[idx + 1:]:
+                            if not nxt.startswith('#'):
+                                stream_uri = nxt
+                                break
+                        if not stream_uri:
+                            continue
+                        fmt_url = urllib.parse.urljoin(master_url, stream_uri)
+                        if fmt_url in formats_set:
+                            continue
+                        formats_set.add(fmt_url)
+
+                        w, h, tbr, fps = None, None, None, None
+                        m_res = re.search(r'RESOLUTION=(\d+)x(\d+)', ln)
+                        if m_res:
+                            w, h = int(m_res.group(1)), int(m_res.group(2))
+                        m_bw = re.search(r'(?:^|,)BANDWIDTH=(\d+)', ln)
+                        if m_bw:
+                            tbr = int(m_bw.group(1)) / 1000.0
+                        m_fps = re.search(r'FRAME-RATE=([\d.]+)', ln)
+                        if m_fps:
+                            try:
+                                fps = float(m_fps.group(1))
+                            except Exception:
+                                pass
+                        fmt_item = {
+                            'url': fmt_url,
+                            'format_id': f'{h}p-hls' if h else 'hls',
+                            'ext': 'mp4',
+                            'protocol': 'm3u8_native',
+                        }
+                        if w:
+                            fmt_item['width'] = w
+                        if h:
+                            fmt_item['height'] = h
+                        if tbr:
+                            fmt_item['tbr'] = tbr
+                        if fps:
+                            fmt_item['fps'] = fps
+                        formats.append(fmt_item)
+                if formats:
+                    break
+            elif '#EXTINF' in m3u8_text and master_url not in formats_set:
+                formats_set.add(master_url)
+                formats.append({
+                    'url': master_url,
+                    'format_id': 'hls',
+                    'ext': 'mp4',
+                    'protocol': 'm3u8_native',
+                })
+                break
+
+        if not formats:
+            raise _XhExtractorError('No video formats found in xHamster HLS playlist', expected=True)
+
+        return {
+            'id': video_id,
+            'title': title or f'xHamster_{video_id}',
+            'thumbnail': thumbnail,
+            'duration': duration,
+            'formats': formats,
+            'age_limit': 18,
+            'is_video': True,
+        }
+
+    _xh_mod.XHamsterIE._real_extract = _patched_xh_real_extract
+    print("[EXTRACT_VIDEO] Hot-patched XHamsterIE._real_extract for preload HLS support", flush=True)
+except Exception as _xh_patch_err:
+    print(f"[EXTRACT_VIDEO] Failed to hot-patch XHamsterIE: {_xh_patch_err}", flush=True)
+
 
 def _write_cookie_file(cookies_str, domain):
     """Write a Netscape cookie file from a raw 'k=v; k2=v2' string."""
